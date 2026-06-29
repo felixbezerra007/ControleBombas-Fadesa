@@ -5,6 +5,8 @@
   Data: 06/01/2026
   Placa: CLP KONTRONIK
   ATUALIZAÇÃO: 07/01/2026 - Criado alternação em millis da sirene, e ao mudar para manual desligar as bombas;
+               23/01/2026 - Alteração das variáveis tempo em conversão e tempo bomba ligada para 6h;
+               23/06/2026 - Implementação tempo de bomba ligada e reset;
   Obs.: 
     - Monitoramento de nível caixa metálica (3 sensores)
     - Monitoramento de nível caixa do prédio (2 sensores)
@@ -50,12 +52,18 @@ DallasTemperature sensors(&oneWire);
 #define BOMBA2 12      // RL2 - Bomba caixa prédio
 #define BOMBA1 13      // RL1 - Bomba caixa metálica
 
+//Conversão unidades de Tempo
+#define SEGUNDO  1000UL
+#define MINUTO   (60UL * SEGUNDO)
+#define HORA     (60UL * MINUTO)
+
 // Variáveis de tempo (ajustáveis)
-unsigned long tempoLigarBomba1 = 4000;      // 4s
-unsigned long tempoDesligarBomba1 = 3000;   // 3s
-unsigned long tempoMaxBomba1 = 3600000;     // 1 hora (60min) 3600000ms
-unsigned long tempoLigarBomba2 = 4000;      // 4s
-unsigned long tempoDesligarBomba2 = 4000;   // 4s
+unsigned long tempoLigarBomba1    = 4 * SEGUNDO;
+unsigned long tempoDesligarBomba1 = 3 * SEGUNDO;
+unsigned long tempoMaxBomba1     = 10 * HORA;
+unsigned long tempoLigarBomba2   = 4 * SEGUNDO;
+unsigned long tempoDesligarBomba2= 4 * SEGUNDO;
+
 
 // Temperaturas ventilador
 float tempMaxVent = 35.0;
@@ -68,6 +76,9 @@ float tensaoMinima = 20.0;
 bool bomba1Ligada = false;
 bool bomba2Ligada = false;
 bool ventiladorLigado = false;
+bool falhaReservatorioVazio = false;
+bool lcdFalhaReservatorio = false;
+bool boia3Atingida = false;
 unsigned long tempoInicialBoia3 = 0;
 unsigned long tempoInicialBoia1 = 0;
 unsigned long tempoInicialBoia4 = 0;
@@ -87,6 +98,15 @@ bool estadoPiscada = false;
 //unsigned long ultimaAtualizacaoTemp = 0;
 unsigned long ultimaAlterna = 0;
 bool sireneAlterna = false;
+
+// Controle de log de transição de estado (evita spam no Serial)
+#define ESTADO_NORMAL        0
+#define ESTADO_MANUAL        1
+#define ESTADO_FALHA1        2
+#define ESTADO_FALHA2        3
+#define ESTADO_FALHA_FONTE   4
+#define ESTADO_RESERV_VAZIO  5
+int estadoAnterior = -1; // força log na primeira passagem do loop
 
 // Caracteres customizados para barra de progresso e símbolo de grau
 byte vazio[8] = {0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111};
@@ -144,11 +164,11 @@ void setup() {
   lcd.setCursor(0,2);
   lcd.print(" Eng. Felix Bezerra ");
   lcd.setCursor(0,3);
-  lcd.print("v1.0 - Rev1 Jan2026 ");
+  lcd.print("v1.0 - Rev3 Jun2026 ");
   delay(8000);
   lcd.clear();
   lcd.setCursor(0,0);
-  lcd.print("        FADESA       ");
+  lcd.print("       FADESA        ");
   lcd.setCursor(0,1);
   lcd.print(" CONTROLE AUTOMATICO ");
   lcd.setCursor(0,2);
@@ -189,11 +209,26 @@ void loop() {
   bool modoAuto = digitalRead(AUT_MAN) == HIGH;
   bool falha1 = digitalRead(FALHA1) == LOW;
   bool falha2 = digitalRead(FALHA2) == LOW;
-  bool boia1 = digitalRead(BOIA1) == HIGH;
-  bool boia2 = digitalRead(BOIA2) == HIGH;
-  bool boia3 = digitalRead(BOIA3) == LOW;
-  bool boia4 = digitalRead(BOIA4) == HIGH;
+  bool boia1 = digitalRead(BOIA1) == HIGH; // bóia NA nivel cheio
+  bool boia2 = digitalRead(BOIA2) == HIGH; // bóia NA nivel meio
+  bool boia3 = digitalRead(BOIA3) == HIGH; // bóia NA nivel baixo
+  bool boia4 = digitalRead(BOIA4) == HIGH; // bóia NA nivel cheio
   bool boia5 = digitalRead(BOIA5) == LOW;
+
+  static bool ultimaBoia4 = false;
+  static bool ultimaBoia5 = false;
+
+  if (boia4 != ultimaBoia4) {
+    Serial.print("[LOG] BOIA4 mudou para ");
+    Serial.println(boia4 ? "HIGH (NIVEL CHEIO)" : "LOW");
+    ultimaBoia4 = boia4;
+  }
+
+  if (boia5 != ultimaBoia5) {
+    Serial.print("[LOG] BOIA5 mudou para ");
+    Serial.println(boia5 ? "HIGH (NIVEL BAIXO)" : "LOW");
+    ultimaBoia5 = boia5;
+  }  // bóia NF nivel baixo
   
   // Controle de piscada (500ms)
   if (millis() - ultimaPiscada >= 500) {
@@ -216,6 +251,11 @@ void loop() {
   
   if (!modoAuto) {
     // Modo Manual
+    if (estadoAnterior != ESTADO_MANUAL) {
+      Serial.print("[LOG] MODO MANUAL ATIVADO | millis=");
+      Serial.println(millis());
+      estadoAnterior = ESTADO_MANUAL;
+    }
     desligarBombas();
     digitalWrite(SIRENE, LOW);
     mostrarDisplayModoManual(temperatura);
@@ -225,6 +265,11 @@ void loop() {
 
   } else if (falha1) {
     // Falha na Caixa 1
+    if (estadoAnterior != ESTADO_FALHA1) {
+      Serial.print("[LOG] FALHA1 DETECTADA (disjuntor caixa metalica) | millis=");
+      Serial.println(millis());
+      estadoAnterior = ESTADO_FALHA1;
+    }
     desligarBomba1();
     //digitalWrite(SIRENE, HIGH);
     if (sireneAlterna) digitalWrite(SIRENE, HIGH);
@@ -235,6 +280,11 @@ void loop() {
     mostrarDisplayFalha1(temperatura, boia1, boia2, boia4, boia5);
   } else if (falha2) {
     // Falha na Caixa 2
+    if (estadoAnterior != ESTADO_FALHA2) {
+      Serial.print("[LOG] FALHA2 DETECTADA (disjuntor caixa predio) | millis=");
+      Serial.println(millis());
+      estadoAnterior = ESTADO_FALHA2;
+    }
     desligarBomba2();
     //digitalWrite(SIRENE, HIGH);
     if (sireneAlterna) digitalWrite(SIRENE, HIGH);
@@ -245,9 +295,36 @@ void loop() {
     mostrarDisplayFalha2(temperatura, boia1, boia2, boia4, boia5);
   } else if (falhaFonte) {
     // Falha de tensão
+    if (estadoAnterior != ESTADO_FALHA_FONTE) {
+      Serial.print("[LOG] FALHA DE FONTE DETECTADA | tensao=");
+      Serial.print(tensao);
+      Serial.print("V | millis=");
+      Serial.println(millis());
+      estadoAnterior = ESTADO_FALHA_FONTE;
+    }
     mostrarDisplayFalhaTensao(temperatura);
+  } else if (falhaReservatorioVazio) {
+    if (estadoAnterior != ESTADO_RESERV_VAZIO) {
+      Serial.print("[LOG] RESERVATORIO VAZIO - AGUARDANDO RESET | millis=");
+      Serial.println(millis());
+      estadoAnterior = ESTADO_RESERV_VAZIO;
+    }
+    desligarBomba1();   // mantém Bomba2 operando normalmente
+
+    // Continua controlando a caixa do prédio normalmente
+    controlarBomba2(boia4, boia5);
+
+    digitalWrite(SIRENE, HIGH);
+    digitalWrite(LED1, LOW);
+    digitalWrite(LED2, bomba2Ligada ? HIGH : LOW);
+    mostrarDisplayReservatorioVazio();
   } else {
     // Modo Automático Normal
+    if (estadoAnterior != ESTADO_NORMAL) {
+      Serial.print("[LOG] MODO AUTOMATICO NORMAL | millis=");
+      Serial.println(millis());
+      estadoAnterior = ESTADO_NORMAL;
+    }
     digitalWrite(SIRENE, LOW);
     
     // Controle Bomba 1 (Caixa Metálica)
@@ -296,16 +373,30 @@ void controlarVentilador(float temp) {
   if (temp >= tempMaxVent && !ventiladorLigado) {
     digitalWrite(VENTILADOR, HIGH);
     ventiladorLigado = true;
+    Serial.print("[LOG] VENTILADOR LIGADO | temp=");
+    Serial.print(temp);
+    Serial.print("C | millis=");
+    Serial.println(millis());
   } else if (temp <= tempMinVent && ventiladorLigado) {
     digitalWrite(VENTILADOR, LOW);
     ventiladorLigado = false;
+    Serial.print("[LOG] VENTILADOR DESLIGADO | temp=");
+    Serial.print(temp);
+    Serial.print("C | millis=");
+    Serial.println(millis());
   }
 }
 
 void controlarBomba1(bool boia1, bool boia3) {
+  if (falhaReservatorioVazio) {
+    desligarBomba1();
+    return;
+  }
+
   // Lógica para ligar bomba1
   if (!bomba1Ligada) {
-    if (boia3) {
+    // Liga quando a caixa está abaixo da bóia mínima (BOIA3 = LOW)
+    if (!boia3) {
       if (!contagemBoia3Ativa) {
         tempoInicialBoia3 = millis();
         contagemBoia3Ativa = true;
@@ -313,31 +404,62 @@ void controlarBomba1(bool boia1, bool boia3) {
         digitalWrite(BOMBA1, HIGH);
         bomba1Ligada = true;
         tempoLigadaBomba1 = millis();
+        // Reinicia o rastreamento de Boia3 a CADA novo ciclo de acionamento,
+        // para que o tempoMaxBomba1 nunca fique "travado" por um atuar/desatuar
+        // de Boia3 ocorrido em um ciclo anterior.
+        boia3Atingida = false;
         contagemBoia3Ativa = false;
+
+        Serial.print("[LOG] BOMBA1 LIGADA | millis=");
+        Serial.println(millis());
       }
     } else {
       contagemBoia3Ativa = false;
     }
   }
-  
-  // Lógica para desligar bomba1
+
+  // Lógica para desligar bomba1 — checagens independentes, nenhuma delas
+  // usa "return" antecipado, garantindo que ambas sejam sempre avaliadas
+  // enquanto a bomba estiver ligada.
   if (bomba1Ligada) {
-    // Verificar timeout de 1 hora
-    if (millis() - tempoLigadaBomba1 >= tempoMaxBomba1) {
-      desligarBomba1();
-      return;
-    }
-    
-    // Verificar nível cheio
-    if (boia1) {
-      if (!contagemBoia1Ativa) {
-        tempoInicialBoia1 = millis();
-        contagemBoia1Ativa = true;
-      } else if (millis() - tempoInicialBoia1 >= tempoDesligarBomba1) {
+
+    // Supervisão contínua da BOIA3.
+    // Sempre que BOIA3 ficar LOW inicia a contagem.
+    // Se voltar HIGH, reinicia a contagem.
+    if (!boia3) {
+      if (!boia3Atingida) {
+        boia3Atingida = true;
+        tempoLigadaBomba1 = millis();
+      }
+
+      if (millis() - tempoLigadaBomba1 >= tempoMaxBomba1) {
+        falhaReservatorioVazio = true;
+        Serial.print("[LOG] FALHA RESERVATORIO VAZIO (CX1) | BOIA3 permaneceu LOW | millis=");
+        Serial.println(millis());
         desligarBomba1();
+        return;
       }
     } else {
-      contagemBoia1Ativa = false;
+      boia3Atingida = false;
+    }
+
+    bool desligouPorTempo = false;
+
+    // Verificar nível cheio (Boia1) — sempre avaliado se a bomba ainda
+    // estiver ligada neste ciclo (não é pulado pelo desligamento por tempo)
+    if (!desligouPorTempo) {
+      if (boia1) {
+        if (!contagemBoia1Ativa) {
+          tempoInicialBoia1 = millis();
+          contagemBoia1Ativa = true;
+        } else if (millis() - tempoInicialBoia1 >= tempoDesligarBomba1) {
+          Serial.print("[LOG] BOMBA1 DESLIGADA por BOIA1 (nivel cheio CX1) | millis=");
+          Serial.println(millis());
+          desligarBomba1();
+        }
+      } else {
+        contagemBoia1Ativa = false;
+      }
     }
   }
 }
@@ -350,6 +472,17 @@ void controlarBomba2(bool boia4, bool boia5) {
         tempoInicialBoia4 = millis();
         contagemBoia4Ativa = true;
       } else if (millis() - tempoInicialBoia4 >= tempoDesligarBomba2) {
+        Serial.println("=================================");
+          Serial.println("[LOG] DESLIGANDO BOMBA2");
+          Serial.print("BOIA4 = ");
+          Serial.println(boia4);
+          Serial.print("BOIA5 = ");
+          Serial.println(boia5);
+          Serial.print("millis = ");
+          Serial.println(millis());
+          Serial.println("=================================");
+          Serial.print("[LOG] BOMBA2 DESLIGADA por BOIA4 (nivel cheio CX2) | millis=");
+        Serial.println(millis());
         desligarBomba2();
       }
     } else {
@@ -367,6 +500,8 @@ void controlarBomba2(bool boia4, bool boia5) {
         digitalWrite(BOMBA2, HIGH);
         bomba2Ligada = true;
         contagemBoia5Ativa = false;
+        Serial.print("[LOG] BOMBA2 LIGADA | millis=");
+        Serial.println(millis());
       }
     } else {
       contagemBoia5Ativa = false;
@@ -375,6 +510,10 @@ void controlarBomba2(bool boia4, bool boia5) {
 }
 
 void desligarBomba1() {
+  if (bomba1Ligada) {
+    Serial.print("[LOG] BOMBA1 -> OFF (comando geral) | millis=");
+    Serial.println(millis());
+  }
   digitalWrite(BOMBA1, LOW);
   bomba1Ligada = false;
   contagemBoia1Ativa = false;
@@ -382,6 +521,10 @@ void desligarBomba1() {
 }
 
 void desligarBomba2() {
+  if (bomba2Ligada) {
+    Serial.print("[LOG] BOMBA2 -> OFF (comando geral) | millis=");
+    Serial.println(millis());
+  }
   digitalWrite(BOMBA2, LOW);
   bomba2Ligada = false;
   contagemBoia4Ativa = false;
@@ -601,4 +744,25 @@ void mostrarDisplayFalhaTensao(float temp) {
   //lcd.setCursor(14, 3);
   //lcd.print(tensao, 1);
   //lcd.print("V");
+}
+
+void mostrarDisplayReservatorioVazio() {
+
+  {
+    lcd.clear();
+
+    lcd.setCursor(0, 0);
+    lcd.print(" ***RESERV VAZIO*** ");
+
+    lcd.setCursor(0, 1);
+    lcd.print("  Aguardando RESET  ");
+
+    lcd.setCursor(0, 2);
+    lcd.print(" ***TEMPO BOMBA***  ");
+
+    lcd.setCursor(0, 3);
+    lcd.print(" >>>LIGADA ALTO<<<  ");
+
+
+  }
 }
